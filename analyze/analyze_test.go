@@ -60,27 +60,33 @@ func TestAnalyze_HeldLock(t *testing.T) {
 	m.Unlock()
 }
 
-func TestAnalyze_UntrackedLockNotHeld(t *testing.T) {
+func TestAnalyze_PlainLockHeld(t *testing.T) {
 	var buf bytes.Buffer
 	m := deadlog.New(
-		deadlog.WithName("untracked-test"),
+		deadlog.WithName("plain-lock"),
 		deadlog.WithLogger(deadlog.WriterLogger(&buf)),
 	)
 
-	// Lock() uses WLOCK which is untracked - should NOT show as held
+	// Plain Lock() is tracked: without Unlock it shows as held
 	m.Lock()
 
-	result, err := Analyze(&buf)
+	result, err := Analyze(bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatalf("Analyze error: %v", err)
 	}
-
-	// WLOCK is untracked, so no "held" should be reported
-	if len(result.Held) != 0 {
-		t.Errorf("expected 0 held locks for untracked WLOCK, got %d", len(result.Held))
+	if len(result.Held) != 1 || result.Held[0].Type != "LOCK" {
+		t.Fatalf("expected 1 held LOCK, got %+v", result.Held)
 	}
 
+	// After Unlock it is no longer held
 	m.Unlock()
+	result, err = Analyze(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Analyze error: %v", err)
+	}
+	if len(result.Held) != 0 {
+		t.Errorf("expected 0 held locks after Unlock, got %d", len(result.Held))
+	}
 }
 
 func TestAnalyze_StuckWaiting(t *testing.T) {
@@ -114,17 +120,17 @@ func TestAnalyze_StuckWaiting(t *testing.T) {
 		t.Fatalf("Analyze error: %v", err)
 	}
 
-	// Lock() uses WLOCK (untracked), so no "held" reported
-	if len(result.Held) != 0 {
-		t.Errorf("expected 0 held locks (WLOCK is untracked), got %d", len(result.Held))
+	// The first Lock() is held
+	if len(result.Held) != 1 {
+		t.Errorf("expected 1 held lock, got %d", len(result.Held))
 	}
 
 	// The waiting goroutine is stuck (START without ACQUIRED)
 	if len(result.Stuck) != 1 {
 		t.Errorf("expected 1 stuck lock, got %d", len(result.Stuck))
 	}
-	if len(result.Stuck) > 0 && result.Stuck[0].Type != "WLOCK" {
-		t.Errorf("expected stuck type WLOCK, got %s", result.Stuck[0].Type)
+	if len(result.Stuck) > 0 && result.Stuck[0].Type != "LOCK" {
+		t.Errorf("expected stuck type LOCK, got %s", result.Stuck[0].Type)
 	}
 
 	// Clean up
@@ -157,27 +163,32 @@ func TestAnalyze_RLockHeld(t *testing.T) {
 	m.RUnlock()
 }
 
-func TestAnalyze_UntrackedRLockNotHeld(t *testing.T) {
+func TestAnalyze_PlainRLockHeld(t *testing.T) {
 	var buf bytes.Buffer
 	m := deadlog.New(
-		deadlog.WithName("untracked-rlock"),
+		deadlog.WithName("plain-rlock"),
 		deadlog.WithLogger(deadlog.WriterLogger(&buf)),
 	)
 
-	// RLock() uses RWLOCK which is untracked - should NOT show as held
+	// Plain RLock() is tracked: without RUnlock it shows as held
 	m.RLock()
 
-	result, err := Analyze(&buf)
+	result, err := Analyze(bytes.NewReader(buf.Bytes()))
 	if err != nil {
 		t.Fatalf("Analyze error: %v", err)
 	}
-
-	// RWLOCK is untracked, so no "held" should be reported
-	if len(result.Held) != 0 {
-		t.Errorf("expected 0 held locks for untracked RWLOCK, got %d", len(result.Held))
+	if len(result.Held) != 1 || result.Held[0].Type != "RLOCK" {
+		t.Fatalf("expected 1 held RLOCK, got %+v", result.Held)
 	}
 
 	m.RUnlock()
+	result, err = Analyze(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("Analyze error: %v", err)
+	}
+	if len(result.Held) != 0 {
+		t.Errorf("expected 0 held locks after RUnlock, got %d", len(result.Held))
+	}
 }
 
 func TestAnalyze_WithTrace(t *testing.T) {
@@ -213,10 +224,10 @@ func TestAnalyze_MultipleIssues(t *testing.T) {
 	m1 := deadlog.New(deadlog.WithName("mutex-1"), deadlog.WithLogger(logger))
 	m2 := deadlog.New(deadlog.WithName("mutex-2"), deadlog.WithLogger(logger))
 
-	// m1 is held (use LockFunc for tracked type)
+	// m1 is held
 	_ = m1.LockFunc()
 
-	// m2 has a waiter (use Lock for untracked, waiter also uses Lock)
+	// m2 is held and has a waiter
 	m2.Lock()
 	started := make(chan struct{})
 	done := make(chan struct{})
@@ -234,10 +245,9 @@ func TestAnalyze_MultipleIssues(t *testing.T) {
 		t.Fatalf("Analyze error: %v", err)
 	}
 
-	// Only m1 (LOCK type from LockFunc) shows as held
-	// m2 uses Lock() which is WLOCK (untracked)
-	if len(result.Held) != 1 {
-		t.Errorf("expected 1 held lock (tracked LOCK only), got %d", len(result.Held))
+	// Both m1 and m2 are held
+	if len(result.Held) != 2 {
+		t.Errorf("expected 2 held locks, got %d", len(result.Held))
 	}
 	// One waiter stuck on m2
 	if len(result.Stuck) != 1 {
@@ -342,7 +352,7 @@ func TestAnalyze_ConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestAnalyze_MixedTrackedUntracked(t *testing.T) {
+func TestAnalyze_MixedPlainAndFunc(t *testing.T) {
 	var buf bytes.Buffer
 	var bufMu sync.Mutex
 
@@ -352,26 +362,28 @@ func TestAnalyze_MixedTrackedUntracked(t *testing.T) {
 		deadlog.WriterLogger(&buf)(e)
 	}
 
-	// Create mutexes with different names to distinguish them
-	tracked1 := deadlog.New(deadlog.WithName("tracked-1"), deadlog.WithLogger(safeLogger))
-	tracked2 := deadlog.New(deadlog.WithName("tracked-2"), deadlog.WithLogger(safeLogger))
-	untracked1 := deadlog.New(deadlog.WithName("untracked-1"), deadlog.WithLogger(safeLogger))
-	untracked2 := deadlog.New(deadlog.WithName("untracked-2"), deadlog.WithLogger(safeLogger))
+	m1 := deadlog.New(deadlog.WithName("m1"), deadlog.WithLogger(safeLogger))
+	m2 := deadlog.New(deadlog.WithName("m2"), deadlog.WithLogger(safeLogger))
+	m3 := deadlog.New(deadlog.WithName("m3"), deadlog.WithLogger(safeLogger))
 
-	// Tracked locks (LockFunc) - don't release, should show as held
-	_ = tracked1.LockFunc()
-	_ = tracked2.RLockFunc()
+	// Held via LockFunc / RLockFunc
+	_ = m1.LockFunc()
+	_ = m2.RLockFunc()
+	// Held via plain Lock
+	m3.Lock()
 
-	// Untracked locks (Lock/RLock) - don't release, should NOT show as held
-	untracked1.Lock()
-	untracked2.RLock()
+	// Acquired and released via plain Lock/Unlock and RLock/RUnlock - not held
+	m2.RLock()
+	m2.RUnlock()
 
-	// Create some stuck waiters on untracked locks
+	// A waiter stuck on m3
 	started := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
 		close(started)
-		untracked1.Lock() // will block
-		untracked1.Unlock()
+		m3.Lock() // will block
+		m3.Unlock()
+		close(done)
 	}()
 	<-started
 	time.Sleep(50 * time.Millisecond)
@@ -379,46 +391,33 @@ func TestAnalyze_MixedTrackedUntracked(t *testing.T) {
 	bufMu.Lock()
 	result, err := Analyze(bytes.NewReader(buf.Bytes()))
 	bufMu.Unlock()
-
 	if err != nil {
 		t.Fatalf("Analyze error: %v", err)
 	}
 
-	// Should have exactly 2 held (tracked-1 LOCK, tracked-2 RLOCK)
-	if len(result.Held) != 2 {
-		t.Errorf("expected 2 held locks (tracked only), got %d", len(result.Held))
-		for _, h := range result.Held {
-			t.Logf("  held: %s %s", h.Type, h.Name)
+	held := map[string]string{}
+	for _, h := range result.Held {
+		held[h.Name] = h.Type
+	}
+	want := map[string]string{"m1": "LOCK", "m2": "RLOCK", "m3": "LOCK"}
+	if len(held) != len(want) || len(result.Held) != len(want) {
+		t.Errorf("expected held %v, got %+v", want, result.Held)
+	}
+	for name, typ := range want {
+		if held[name] != typ {
+			t.Errorf("expected %s held as %s, got %q", name, typ, held[name])
 		}
 	}
 
-	// Should have 1 stuck (waiter on untracked-1)
-	if len(result.Stuck) != 1 {
-		t.Errorf("expected 1 stuck lock, got %d", len(result.Stuck))
-	}
-
-	// Verify the held locks are the right types
-	heldTypes := make(map[string]bool)
-	for _, h := range result.Held {
-		heldTypes[h.Type] = true
-	}
-	if !heldTypes["LOCK"] {
-		t.Error("expected LOCK in held types")
-	}
-	if !heldTypes["RLOCK"] {
-		t.Error("expected RLOCK in held types")
-	}
-
-	// Verify stuck is WLOCK (untracked write lock)
-	if len(result.Stuck) > 0 && result.Stuck[0].Type != "WLOCK" {
-		t.Errorf("expected stuck type WLOCK, got %s", result.Stuck[0].Type)
+	if len(result.Stuck) != 1 || result.Stuck[0].Name != "m3" {
+		t.Errorf("expected 1 stuck on m3, got %+v", result.Stuck)
 	}
 
 	// Clean up
-	tracked1.Unlock()
-	tracked2.RUnlock()
-	untracked1.Unlock()
-	untracked2.RUnlock()
+	m1.Unlock()
+	m2.RUnlock()
+	m3.Unlock()
+	<-done
 }
 
 func updateHealth(mu *deadlog.Mutex) func() {
@@ -495,7 +494,8 @@ func TestShowcase_NamedCallsitesWithTrace(t *testing.T) {
 }
 
 func TestAnalyze_CountsByType(t *testing.T) {
-	// Test with raw JSON to precisely control event types
+	// Test with raw JSON to precisely control event types.
+	// WLOCK/RWLOCK are untracked types emitted by older versions of deadlog.
 	input := `{"type":"LOCK","state":"START","name":"a","id":1,"ts":1}
 {"type":"LOCK","state":"ACQUIRED","name":"a","id":1,"ts":2}
 {"type":"LOCK","state":"START","name":"b","id":2,"ts":3}

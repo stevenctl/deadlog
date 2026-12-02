@@ -14,7 +14,7 @@ import (
 
 // LockInfo contains information about a lock event.
 type LockInfo struct {
-	Type  string // "LOCK", "RLOCK" (tracked), "WLOCK", "RWLOCK" (untracked)
+	Type  string // "LOCK", "RLOCK" (tracked), "WLOCK", "RWLOCK" (untracked, legacy)
 	Name  string // mutex name
 	ID    int    // correlation ID
 	Trace string // stack trace if available
@@ -90,7 +90,7 @@ func Analyze(r io.Reader) (*Result, error) {
 	// Find held: acquired but never released (only for tracked types)
 	for key, info := range acquires {
 		if !isTrackedType(info.Type) {
-			continue // WLOCK/RWLOCK don't track RELEASED, skip them
+			continue // legacy WLOCK/RWLOCK don't track RELEASED, skip them
 		}
 		if _, released := releases[key]; !released {
 			result.Held = append(result.Held, *info)

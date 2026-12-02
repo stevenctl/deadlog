@@ -15,15 +15,22 @@ go get github.com/stevenctl/deadlog
 
 ## Usage
 
-Replace `sync.Mutex` or `sync.RWMutex` with `deadlog.Mutex`:
+Replace `sync.Mutex` or `sync.RWMutex` with `deadlog.Mutex`. Nothing else changes:
 
 ```go
 import "github.com/stevenctl/deadlog"
 
-// Before
-var mu sync.RWMutex
+type Server struct {
+    // Before
+    mu sync.RWMutex
+    // After
+    mu deadlog.Mutex
+}
+```
 
-// After
+Like `sync.Mutex`, the zero value is ready to use. It logs JSON events to stdout. Use `deadlog.New(...)` when you want to set a name, logger or trace depth:
+
+```go
 var mu = deadlog.New(deadlog.WithName("my-service"))
 ```
 
@@ -39,20 +46,11 @@ mu.RLock()
 defer mu.RUnlock()
 ```
 
-### Tracking unreleased locks
-
-Use `LockFunc()` or `RLockFunc()` to get correlated RELEASED events:
-
-```go
-unlock := mu.LockFunc()
-defer unlock()
-```
-
-This logs START, ACQUIRED, and RELEASED events with the same correlation ID, making it easy to identify which lock was never released.
+Every lock operation logs START, ACQUIRED and RELEASED events with the same correlation ID. That makes it easy to find which lock was never released. `RUnlock()` is matched to a read lock held by the calling goroutine. If that goroutine holds none, it uses the most recent read lock.
 
 ### Named callsites
 
-Use `WithLockName()` to label individual lock operations on the same mutex:
+Use `LockFunc()` / `RLockFunc()` with `WithLockName()` to label individual lock operations on the same mutex:
 
 ```go
 mu := deadlog.New(deadlog.WithName("player-state"), deadlog.WithTrace(1))
@@ -104,6 +102,22 @@ mu := deadlog.New(
     deadlog.WithTrace(5), // 5 frames deep
 )
 ```
+
+### Package-level defaults
+
+`SetDefaults` takes the same options as `New`. It applies them to every mutex, including zero-value `deadlog.Mutex` fields, unless a mutex sets that option itself. It's handy when you've swapped types throughout a codebase and want to configure them all in one place:
+
+```go
+func main() {
+    deadlog.SetDefaults(
+        deadlog.WithLogger(deadlog.WriterLogger(f)),
+        deadlog.WithTrace(3),
+    )
+    // ...
+}
+```
+
+Defaults are looked up each time an event is logged, so they also apply to mutexes created before the call (e.g. package-level vars). `SetDefaults(deadlog.WithLogger(nil))` turns logging off everywhere, and `ResetDefaults()` restores the initial settings.
 
 ### Custom logging
 
@@ -186,26 +200,22 @@ Fields:
 
 ### Lock Types
 
-| Method | Type | Tracked | Description |
-|--------|------|---------|-------------|
-| `LockFunc()` | `LOCK` | Yes | Write lock with RELEASED tracking |
-| `RLockFunc()` | `RLOCK` | Yes | Read lock with RELEASED tracking |
-| `Lock()` | `WLOCK` | No | Write lock, no RELEASED event |
-| `RLock()` | `RWLOCK` | No | Read lock, no RELEASED event |
+| Method | Type | Description |
+|--------|------|-------------|
+| `Lock()` / `LockFunc()` | `LOCK` | Write lock |
+| `RLock()` / `RLockFunc()` | `RLOCK` | Read lock |
 
-**Tracked** types (`LOCK`, `RLOCK`) emit RELEASED events via the unlock function, so the analyzer can detect held locks. **Untracked** types (`WLOCK`, `RWLOCK`) are drop-in compatible with `sync.Mutex`/`sync.RWMutex` but won't be reported as "held" since there's no RELEASED event to correlate.
-
-Use untracked methods (`Lock()`/`RLock()`) initially to detect contention, then switch to tracked methods (`LockFunc()`/`RLockFunc()`) where you need to identify which locks are being held.
+Older versions of deadlog emitted the untracked types `WLOCK` and `RWLOCK` from `Lock()` and `RLock()`. The analyzer still accepts them, but it never reports them as held.
 
 ## How It Works
 
 1. **START**: Logged before attempting to acquire the lock
 2. **ACQUIRED**: Logged after the lock is acquired
-3. **RELEASED**: Logged when the unlock function is called (only with `LockFunc()`/`RLockFunc()`)
+3. **RELEASED**: Logged before the lock is released (`Unlock()`, `RUnlock()`, or the function returned by `LockFunc()`/`RLockFunc()`)
 
 The analyzer detects:
-- **Stuck**: START without ACQUIRED (goroutine waiting for a lock) - all types
-- **Held**: ACQUIRED without RELEASED (lock not released) - tracked types only (`LOCK`, `RLOCK`)
+- **Stuck**: START without ACQUIRED (goroutine waiting for a lock)
+- **Held**: ACQUIRED without RELEASED (lock not released)
 
 ## License
 
